@@ -311,7 +311,7 @@ config ZEPHYR_DP_SCHEDULER_MIN_STACK_SIZE
 
 config ZEPHYR_DP_FAULT_WQ_STACK_SIZE
 	int "Stack size of the per-core DP fault recovery work queue"
-	default 2048
+	default 4096
 	depends on ZEPHYR_DP_SCHEDULER && SOF_USERSPACE_APPLICATION
 	help
 	  When a DP module faults, only its DP thread is aborted. A kernel
