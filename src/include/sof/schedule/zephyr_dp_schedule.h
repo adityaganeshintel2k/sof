@@ -180,7 +180,8 @@ void scheduler_dp_recalculate(struct scheduler_dp_data *dp_sch);
  * @param[out] flat IPC parameter area in the task memory.
  * @param[out] config_data LARGE_CONFIG_GET reply buffer, or NULL.
  * @param[out] core Core of the DP task.
- * @return 0 on success, -EINVAL if @p mod has no DP task. Kernel context only.
+ * @return 0 on success, -EINVAL if @p mod has no DP task, -ENODEV if its DP
+ *	   thread has faulted. Kernel context only.
  */
 int scheduler_dp_task_ipc_params(const struct processing_module *mod, struct k_event **event,
 				 struct ipc4_flat **flat, const void **config_data,

@@ -587,7 +587,8 @@ e_tmem:
 
 /*
  * Get the objects needed to send an IPC to the DP thread of @mod from the
- * kernel-only record. Returns -EINVAL if @mod has no DP task.
+ * kernel-only record. Returns -EINVAL if @mod has no DP task, -ENODEV if its
+ * DP thread has faulted.
  */
 int scheduler_dp_task_ipc_params(const struct processing_module *mod, struct k_event **event,
 				 struct ipc4_flat **flat, const void **config_data,
@@ -597,6 +598,9 @@ int scheduler_dp_task_ipc_params(const struct processing_module *mod, struct k_e
 
 	if (!dp_task_kobj_peek_mod(mod, &kobj))
 		return -EINVAL;
+
+	if (kobj.state != DP_KOBJ_ALIVE)
+		return -ENODEV;
 
 	*event = kobj.event;
 	*flat = kobj.flat;
