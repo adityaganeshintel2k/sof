@@ -43,6 +43,31 @@ extern struct tr_ctx dp_tr;
  */
 
 static struct objpool_head dp_mdom_head = {.list = LIST_INIT(dp_mdom_head.list)};
+/*
+ * Protects dp_mdom_head. objpool_alloc() and objpool_free() update the pool
+ * without locking. DP task creation and the module delete path are serialized
+ * by IPC processing, but the DP fault recovery work frees domains outside of
+ * it, concurrently with a DP module being created on another core.
+ */
+static K_MUTEX_DEFINE(dp_mdom_lock);
+
+static struct k_mem_domain *dp_mdom_alloc(void)
+{
+	struct k_mem_domain *mdom;
+
+	k_mutex_lock(&dp_mdom_lock, K_FOREVER);
+	mdom = objpool_alloc(&dp_mdom_head, sizeof(*mdom), SOF_MEM_FLAG_COHERENT);
+	k_mutex_unlock(&dp_mdom_lock);
+
+	return mdom;
+}
+
+static void dp_mdom_free(struct k_mem_domain *mdom)
+{
+	k_mutex_lock(&dp_mdom_lock, K_FOREVER);
+	objpool_free(&dp_mdom_head, mdom);
+	k_mutex_unlock(&dp_mdom_lock);
+}
 
 /* Synchronization semaphore for the scheduler thread to wait for DP startup */
 #define DP_SYNC_INIT(i, _)	Z_SEM_INITIALIZER(dp_sync[i], 0, 1)
@@ -62,7 +87,8 @@ struct scheduler_dp_task_kobj {
 	struct list_item list;
 	struct task *task;
 	struct processing_module *mod;
-	const struct comp_dev *dev;	/* component of mod, before module code ran */
+	struct comp_dev *dev;		/* component of mod, before module code ran */
+	const struct comp_driver *orig_drv; /* mod->dev->drv before it was pointed at the copy */
 	struct k_event *event;
 	struct k_thread *thread;
 	struct ipc4_flat *flat;		/* IPC parameter area in task memory */
@@ -418,7 +444,7 @@ static void scheduler_dp_domain_free(struct processing_module *pmod, struct k_me
 	/* All partitions removed, the domain can be freed now */
 	pmod->mdom = NULL;
 	k_mem_domain_deinit(mdom);
-	objpool_free(&dp_mdom_head, mdom);
+	dp_mdom_free(mdom);
 }
 
 /*
@@ -447,6 +473,11 @@ static bool scheduler_dp_internal_free_kobj(struct task *task,
 	k_object_free(kobj->thread);
 	scheduler_dp_domain_free(kobj->mod, kobj->mdom, kobj->mpart, kobj->comp_id);
 
+	/*
+	 * mod->dev->drv points to the driver copy in the task memory, which is
+	 * freed next, or with the module region
+	 */
+	kobj->dev->drv = kobj->orig_drv;
 	dp_task_free(kobj->vreg, kobj->heap, kobj->config_data);
 	dp_task_free(kobj->vreg, kobj->heap,
 		     container_of(task, struct scheduler_dp_task_memory, task));
@@ -580,7 +611,8 @@ int scheduler_dp_task_init(struct task **task, const struct sof_uuid_entry *uid,
 	 * it into pdata for the DP thread.
 	 */
 	struct task_dp_pdata *pdata = &task_memory->pdata;
-	struct scheduler_dp_task_kobj *kobj = rmalloc(SOF_MEM_FLAG_KERNEL | SOF_MEM_FLAG_COHERENT,
+	/* zeroed: a new record is DP_KOBJ_ALIVE and fields added later start as NULL */
+	struct scheduler_dp_task_kobj *kobj = rzalloc(SOF_MEM_FLAG_KERNEL | SOF_MEM_FLAG_COHERENT,
 						      sizeof(*kobj));
 
 	if (!kobj) {
@@ -593,6 +625,8 @@ int scheduler_dp_task_init(struct task **task, const struct sof_uuid_entry *uid,
 	kobj->mod = mod;
 	/* the DP thread has not run module code yet */
 	kobj->dev = mod->dev;
+	/* mod->dev->drv is restored from here before task_memory is freed */
+	kobj->orig_drv = drv;
 	kobj->stack = p_stack;
 	kobj->vreg = vregion_get(vreg);
 	kobj->heap = heap;
@@ -675,8 +709,7 @@ int scheduler_dp_task_init(struct task **task, const struct sof_uuid_entry *uid,
 	scheduler_dp_grant(zephyr_ll_domain_thread(), core);
 #endif
 
-	struct k_mem_domain *mdom = objpool_alloc(&dp_mdom_head, sizeof(*mdom),
-						  SOF_MEM_FLAG_COHERENT);
+	struct k_mem_domain *mdom = dp_mdom_alloc();
 
 	if (!mdom) {
 		tr_err(&dp_tr, "objpool allocation failed");
@@ -789,7 +822,7 @@ e_dom:
 	on_pool = false;
 e_thread:
 	if (on_pool)
-		objpool_free(&dp_mdom_head, mdom);
+		dp_mdom_free(mdom);
 	k_thread_abort(thread_id);
 	k_object_free(kobj->thread);
 e_event:
