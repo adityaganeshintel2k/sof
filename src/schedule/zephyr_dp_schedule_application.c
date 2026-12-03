@@ -172,7 +172,9 @@ static void ipc_thread_unflatten_run(struct processing_module *pmod, struct ipc4
 	}
 }
 
-#define DP_THREAD_IPC_TIMEOUT K_MSEC(100)
+/* How long an IPC waits for the DP thread, and how often it checks for a fault meanwhile */
+#define DP_THREAD_IPC_TIMEOUT_MS	100
+#define DP_THREAD_IPC_POLL_MS		5
 
 /*
  * Result of an IPC to a module whose DP thread has faulted. Its DP task is
@@ -213,16 +215,51 @@ static int scheduler_dp_faulted_ipc_ret(struct processing_module *pmod, unsigned
 }
 
 /*
- * Whether the DP thread of @pmod has faulted and its DP task has been freed.
- * The DP task is created before the first DP thread IPC and only freed by the
- * module delete path, after the last one, or by the DP fault recovery, which
- * clears pmod->dev->task before freeing it. The recovery work runs on the core
- * of the module, below the IPC thread priority, so it can only free the task
- * while this thread is blocked: check again after each blocking call.
+ * Whether the DP thread of @pmod has faulted. The DP task is created before the
+ * first DP thread IPC and only freed by the module delete path, after the last
+ * one, or by the DP fault recovery, which clears pmod->dev->task before freeing
+ * it. The recovery work runs on the core of the module, below the IPC thread
+ * priority, so it can only free the task while this thread is blocked: check
+ * again after each blocking call.
+ *
+ * Before the recovery has run, the kernel already sets the pdata->faulted hint
+ * when the thread faults, see scheduler_dp_thread_faulted(). Only user threads
+ * read it: the kernel doesn't follow pointers in user-writable memory,
+ * scheduler_dp_task_ipc_params() checks its own record instead.
  */
 static bool scheduler_dp_task_faulted(struct processing_module *pmod)
 {
-	return !pmod->dev->task;
+	struct task *task = pmod->dev->task;
+
+	if (!task)
+		return true;
+
+	if (!k_is_user_context())
+		return false;
+
+	return ((struct task_dp_pdata *)task->priv_data)->faulted;
+}
+
+/*
+ * Wait for the DP thread to give dp_sync, for up to DP_THREAD_IPC_TIMEOUT_MS. A
+ * faulted DP thread never does, so wait in DP_THREAD_IPC_POLL_MS slices and stop
+ * as soon as the fault is seen. Waiting for the full timeout instead would make
+ * the forwarding of the IPC to the IPC user thread, which has the same timeout,
+ * time out first, see ipc_user_forward_cmd(): the late completion of this IPC
+ * would then be taken for the completion of the next one.
+ */
+static int scheduler_dp_thread_ipc_wait(struct processing_module *pmod, unsigned int core)
+{
+	unsigned int waited;
+	int ret = -EAGAIN;
+
+	for (waited = 0; waited < DP_THREAD_IPC_TIMEOUT_MS; waited += DP_THREAD_IPC_POLL_MS) {
+		ret = k_sem_take(&dp_sync[core], K_MSEC(DP_THREAD_IPC_POLL_MS));
+		if (ret != -EAGAIN || scheduler_dp_task_faulted(pmod))
+			break;
+	}
+
+	return ret;
 }
 
 /* Signal an IPC and wait for processing completion */
@@ -267,7 +304,7 @@ int scheduler_dp_thread_ipc(struct processing_module *pmod, unsigned int cmd,
 
 	if (cmd == SOF_IPC4_MOD_INIT_INSTANCE) {
 		/* Wait for the DP thread to start */
-		ret = k_sem_take(&dp_sync[core], DP_THREAD_IPC_TIMEOUT);
+		ret = scheduler_dp_thread_ipc_wait(pmod, core);
 		if (scheduler_dp_task_faulted(pmod))
 			return scheduler_dp_faulted_ipc_ret(pmod, cmd, param);
 		if (ret < 0) {
@@ -297,8 +334,8 @@ int scheduler_dp_thread_ipc(struct processing_module *pmod, unsigned int cmd,
 		return ret;
 
 	/* Wait for completion */
-	ret = k_sem_take(&dp_sync[core], DP_THREAD_IPC_TIMEOUT);
-	/* a DP thread that faulted meanwhile never completes it, its task memory is freed */
+	ret = scheduler_dp_thread_ipc_wait(pmod, core);
+	/* a DP thread that faulted meanwhile never completes it */
 	if (scheduler_dp_task_faulted(pmod))
 		return scheduler_dp_faulted_ipc_ret(pmod, cmd, param);
 	if (ret < 0) {
