@@ -428,6 +428,8 @@ int scheduler_dp_task_init(struct task **task, const struct sof_uuid_entry *uid,
 
 	k_thread_access_grant(thread_ipc, kobj->event, thread_id, p_stack, &dp_sync[core]);
 	scheduler_dp_grant(thread_ipc, core);
+	/* the IPC user thread frees DP tasks, see pipeline_comp_dp_task_free() */
+	scheduler_dp_free_lock_grant(thread_ipc, core);
 	scheduler_dp_grant(zephyr_ll_domain_thread(), core);
 #endif
 
