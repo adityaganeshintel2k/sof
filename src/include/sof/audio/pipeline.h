@@ -456,6 +456,16 @@ int pipeline_comp_dp_task_init(const struct scheduler_dp_module *dpm,
 			       const struct module_ext_init_data *ext_init);
 
 /**
+ * \brief Frees the DP task of a component, if it still has one.
+ *
+ * Serialized with the DP fault recovery by scheduler_dp_free_lock(): if the DP
+ * thread faulted and the recovery has already freed the task, comp->task is
+ * NULL and nothing is done.
+ * \param[in,out] comp Component device whose DP task is freed.
+ */
+void pipeline_comp_dp_task_free(struct comp_dev *comp);
+
+/**
  * \brief Schedules a pipeline copy operation to run after a delay.
  * \param[in,out] p Target pipeline.
  * \param[in] start Pipeline start time in microseconds.
