@@ -279,7 +279,39 @@ static void scheduler_dp_domain_free(struct processing_module *pmod, struct k_me
 }
 
 /*
- * Free the kernel objects of @task, using only the kernel-only record.
+ * Free what the taken record @kobj holds: the thread stack, the thread and
+ * event objects and the memory domain, then the record itself. The task memory
+ * is only freed if @free_task_memory: mod_free() follows the module's allocator
+ * state, which user threads can write. The DP fault recovery leaves it to the
+ * module delete path, which frees it with the rest of the module memory.
+ */
+static void dp_task_kobj_release(struct scheduler_dp_task_kobj *kobj, bool free_task_memory)
+{
+	int ret;
+
+	/* normally already terminated, no-op then */
+	k_thread_abort(kobj->thread);
+
+	/* the stack, from the record: pdata->p_stack is user-writable */
+	ret = user_stack_free(kobj->stack);
+	if (ret < 0)
+		LOG_ERR("comp %#x: DP thread stack free failed %d", kobj->comp_id, ret);
+
+	k_object_free(kobj->event);
+	k_object_free(kobj->thread);
+	scheduler_dp_domain_free(kobj->mod, kobj->mdom, kobj->mpart, kobj->comp_id);
+
+	/* mod->dev->drv points to the driver copy in the task memory */
+	kobj->dev->drv = kobj->orig_drv;
+	if (free_task_memory)
+		mod_free(kobj->mod, container_of(kobj->task, struct scheduler_dp_task_memory,
+						 task));
+	rfree(kobj);
+}
+
+/*
+ * Free the kernel objects and the memory of @task, using only the kernel-only
+ * record.
  *
  * @return false if @task has no record (unknown task or already freed)
  */
@@ -291,16 +323,7 @@ static bool scheduler_dp_internal_free_kobj(struct task *task,
 	if (!kobj)
 		return false;
 
-	/* normally already terminated by scheduler_dp_task_free(), no-op then */
-	k_thread_abort(kobj->thread);
-	k_object_free(kobj->event);
-	k_object_free(kobj->thread);
-	scheduler_dp_domain_free(kobj->mod, kobj->mdom, kobj->mpart, kobj->comp_id);
-
-	/* mod->dev->drv points to the driver copy in the task memory freed next */
-	kobj->dev->drv = kobj->orig_drv;
-	mod_free(kobj->mod, container_of(task, struct scheduler_dp_task_memory, task));
-	rfree(kobj);
+	dp_task_kobj_release(kobj, true);
 
 	return true;
 }
@@ -400,9 +423,9 @@ int scheduler_dp_task_init(struct task **task, const struct sof_uuid_entry *uid,
 	kobj->task = ptask;
 	kobj->mod = mod;
 	kobj->dev = mod->dev;
-	/* the fault recovery frees task_memory, it restores mod->dev->drv from here first */
+	/* restored from here before task_memory is freed, see dp_task_kobj_release() */
 	kobj->orig_drv = drv;
-	/* the fault recovery frees the stack, pdata->p_stack can't be trusted then */
+	/* the stack is freed from here, see dp_task_kobj_release(): pdata is user-writable */
 	kobj->stack = p_stack;
 	list_init(&kobj->faulted);
 	kobj->core = core;
@@ -681,9 +704,9 @@ unsigned int scheduler_dp_task_count(unsigned int core)
  * queues it on the recovery work queue of its core. The work then runs the task
  * part of the module delete path, see scheduler_dp_task_free(), on the dead
  * thread: it removes the task from the DP scheduler, joins the thread, frees
- * its stack, its kernel objects, its memory domain, the task memory and the
- * record. The module itself stays until the host deletes it. Its IPCs then
- * don't reach a DP thread any more, see scheduler_dp_thread_ipc().
+ * its stack, its kernel objects, its memory domain and the record. The task
+ * memory stays with the module until the host deletes it. Its IPCs then don't
+ * reach a DP thread any more, see scheduler_dp_thread_ipc().
  */
 
 /* A faulted DP thread is aborted before the fatal error handler returns */
@@ -793,6 +816,16 @@ static void dp_fault_task_free(struct scheduler_dp_task_kobj *kobj)
 	dp_fault_task_unlink(kobj);
 
 	/*
+	 * Take the record before anything it holds is freed, so that no lookup
+	 * finds it meanwhile. Only the module delete path could also take it,
+	 * and that is serialized with this work by the DP task freeing lock.
+	 */
+	if (!dp_task_kobj_take(task, kobj)) {
+		LOG_ERR("comp %#x: faulted DP task record not found", comp_id);
+		return;
+	}
+
+	/*
 	 * 2. scheduler_dp_task_stop() sets DP_TASK_EVENT_CANCEL here to make a
 	 * live DP thread exit, a dead one doesn't need it.
 	 *
@@ -805,14 +838,8 @@ static void dp_fault_task_free(struct scheduler_dp_task_kobj *kobj)
 		k_thread_abort(kobj->thread);
 	}
 
-	/* 4. the stack, from the record: pdata->p_stack is user-writable */
-	ret = user_stack_free(kobj->stack);
-	if (ret < 0)
-		LOG_ERR("comp %#x: DP thread stack free failed %d", comp_id, ret);
-	kobj->stack = NULL;
-
 	/*
-	 * 5. leave the module without a DP task, before anything the IPC thread
+	 * 4. leave the module without a DP task, before anything the IPC thread
 	 * could still use is freed. The IPC thread can preempt this work: from
 	 * here on its DP thread IPCs return without using the task, and the
 	 * module delete path skips the task, see scheduler_dp_thread_ipc() and
@@ -821,14 +848,14 @@ static void dp_fault_task_free(struct scheduler_dp_task_kobj *kobj)
 	dev->task = NULL;
 
 	/*
-	 * 6. the thread and event objects, the memory domain, then the task
-	 * memory, after restoring mod->dev->drv, which points to the driver copy
-	 * in it, and the record.
+	 * 5. the stack, the thread and event objects, the memory domain and the
+	 * record, after restoring mod->dev->drv. Not the task memory: mod_free()
+	 * would follow the allocator state of the faulted module, which it could
+	 * have overwritten, without the checks the module delete path makes. The
+	 * delete path frees it with the rest of the module memory.
 	 */
-	if (scheduler_dp_internal_free_kobj(task, NULL))
-		LOG_INF("comp %#x: faulted DP task freed", comp_id);
-	else
-		LOG_ERR("comp %#x: faulted DP task record not found", comp_id);
+	dp_task_kobj_release(kobj, false);
+	LOG_INF("comp %#x: faulted DP task freed", comp_id);
 }
 
 static void dp_fault_work_fn(struct k_work *work)

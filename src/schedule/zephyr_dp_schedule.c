@@ -130,7 +130,7 @@ int scheduler_dp_task_stop(void *data, struct task *task)
 int scheduler_dp_task_free(void *data, struct task *task)
 {
 	struct task_dp_pdata *pdata = task->priv_data;
-	int ret;
+	int ret = 0;
 
 	scheduler_dp_task_stop(data, task);
 
@@ -142,9 +142,15 @@ int scheduler_dp_task_free(void *data, struct task *task)
 		pdata->thread_id = NULL;
 	}
 
-	/* free task stack */
-	ret = user_stack_free(pdata->p_stack);
-	pdata->p_stack = NULL;
+	/*
+	 * free task stack. The application variant frees it in the kernel instead,
+	 * from its own record, with the other kernel objects of the task: pdata is
+	 * user-writable.
+	 */
+	if (!IS_ENABLED(CONFIG_SOF_USERSPACE_APPLICATION)) {
+		ret = user_stack_free(pdata->p_stack);
+		pdata->p_stack = NULL;
+	}
 
 	scheduler_dp_internal_free(task);
 
