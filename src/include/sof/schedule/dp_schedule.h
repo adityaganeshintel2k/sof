@@ -32,6 +32,7 @@
 #include <rtos/task.h>
 #include <sof/trace/trace.h>
 #include <user/trace.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <ipc4/base_fw.h>
 #include <ipc4/module.h>
@@ -153,6 +154,20 @@ static inline void scheduler_dp_check_deadline(uint16_t core, uint32_t deadline_
 void scheduler_dp_ll_post_tick(unsigned int core);
 
 #if CONFIG_ZEPHYR_DP_SCHEDULER && CONFIG_SOF_USERSPACE_APPLICATION
+/**
+ * @brief Report that a user thread faulted, if it is a DP thread.
+ *
+ * Called from k_sys_fatal_error_handler() for a user-mode fault, while
+ * @p thread is still the current thread and before z_fatal_error() aborts it.
+ * If @p thread is a DP thread, its DP task is marked as faulted and its
+ * resources are released later by the recovery work queue of its core. Nothing
+ * is freed here, so this is safe to call in exception context.
+ *
+ * @param[in] thread The faulting thread.
+ * @return true if @p thread is a DP thread, false otherwise.
+ */
+bool scheduler_dp_thread_faulted(k_tid_t thread);
+
 /**
  * @brief Take the per-core lock serializing DP task freeing.
  *
