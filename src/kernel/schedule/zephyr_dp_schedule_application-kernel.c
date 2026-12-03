@@ -761,9 +761,9 @@ static bool dp_fault_list_node_valid(struct scheduler_dp_data *dp_sch,
  * the last DP task of the core is removed. That takes the LL scheduler lock,
  * while the LL thread takes dp_lock with the LL scheduler lock held when it
  * starts a DP task from a pipeline trigger: taking both here, asynchronously
- * to IPC processing, could deadlock. The tick source then keeps running a
- * dummy LL task until the next DP task of the core is stopped, scheduling it
- * again for a new DP task is harmless.
+ * to IPC processing, could deadlock. The module delete path cancels it later,
+ * see scheduler_dp_tick_cancel_idle(), until then it keeps running a dummy LL
+ * task. Scheduling it again for a new DP task meanwhile is harmless.
  *
  * @return false if the task can't be removed safely: no DP scheduler, or list
  *	   links that don't check out. Then nothing is changed.

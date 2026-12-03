@@ -184,6 +184,17 @@ void scheduler_dp_free_lock(uint16_t core);
  * @param[in] core Core of the DP task.
  */
 void scheduler_dp_free_unlock(uint16_t core);
+
+/**
+ * @brief Cancel the DP tick source of a core if no DP task is scheduled on it.
+ *
+ * The DP fault recovery doesn't cancel it when it removes the last DP task of
+ * a core, so pipeline_comp_dp_task_free() calls this when it finds the DP task
+ * already freed. Takes the LL scheduler lock and dp_lock, call without them.
+ *
+ * @param[in] core Core of the DP task.
+ */
+void scheduler_dp_tick_cancel_idle(uint16_t core);
 #else
 static inline void scheduler_dp_free_lock(uint16_t core)
 {
@@ -191,6 +202,11 @@ static inline void scheduler_dp_free_lock(uint16_t core)
 }
 
 static inline void scheduler_dp_free_unlock(uint16_t core)
+{
+	(void)core;
+}
+
+static inline void scheduler_dp_tick_cancel_idle(uint16_t core)
 {
 	(void)core;
 }
