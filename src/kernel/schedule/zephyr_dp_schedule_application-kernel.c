@@ -754,7 +754,8 @@ static bool dp_fault_list_node_valid(struct scheduler_dp_data *dp_sch,
 }
 
 /*
- * Remove the faulted task from the DP scheduler, like scheduler_dp_task_stop().
+ * Remove the faulted task from the DP scheduler, like scheduler_dp_task_stop(),
+ * and leave the module without a DP task.
  *
  * Unlike scheduler_dp_task_stop(), this doesn't cancel the DP tick source when
  * the last DP task of the core is removed. That takes the LL scheduler lock,
@@ -800,8 +801,20 @@ static bool dp_fault_task_unlink(struct scheduler_dp_task_kobj *kobj)
 
 	k_spin_unlock(&dp_task_kobj_lock, key);
 
-	if (unlinked)
-		kobj->task->state = SOF_TASK_STATE_CANCEL;
+	if (unlinked) {
+		/*
+		 * With dp_lock held, which scheduler_dp_task_shedule() also takes:
+		 * a pipeline START in the LL thread can't schedule the task again,
+		 * it rejects the FREE state, and after this finds no task for the
+		 * module. From here on the IPCs to the module return without using
+		 * the task too, and the module delete path skips it, see
+		 * scheduler_dp_thread_ipc() and pipeline_comp_dp_task_free(). The
+		 * IPC thread can preempt this work, so this happens before
+		 * anything it could still use is freed.
+		 */
+		kobj->task->state = SOF_TASK_STATE_FREE;
+		kobj->dev->task = NULL;
+	}
 
 	scheduler_dp_unlock(lock_key);
 
@@ -818,14 +831,14 @@ static bool dp_fault_task_unlink(struct scheduler_dp_task_kobj *kobj)
 static void dp_fault_task_free(struct scheduler_dp_task_kobj *kobj)
 {
 	struct task *task = kobj->task;
-	struct comp_dev *dev = kobj->dev;
 	uint32_t comp_id = kobj->comp_id;
 	int ret;
 
 	/*
-	 * 1. stop scheduling the task. If that can't be done safely, free
-	 * nothing: the record stays faulted, and the module delete path frees
-	 * the task, with the checks it makes for a live DP thread.
+	 * 1. stop scheduling the task and leave the module without it. If that
+	 * can't be done safely, free nothing: the record stays faulted, and the
+	 * module delete path frees the task, with the checks it makes for a
+	 * live DP thread.
 	 */
 	if (!dp_fault_task_unlink(kobj)) {
 		LOG_ERR("comp %#x: faulted DP task left for the module delete path", comp_id);
@@ -856,16 +869,7 @@ static void dp_fault_task_free(struct scheduler_dp_task_kobj *kobj)
 	}
 
 	/*
-	 * 4. leave the module without a DP task, before anything the IPC thread
-	 * could still use is freed. The IPC thread can preempt this work: from
-	 * here on its DP thread IPCs return without using the task, and the
-	 * module delete path skips the task, see scheduler_dp_thread_ipc() and
-	 * pipeline_comp_dp_task_free().
-	 */
-	dev->task = NULL;
-
-	/*
-	 * 5. the stack, the thread and event objects, the memory domain and the
+	 * 4. the stack, the thread and event objects, the memory domain and the
 	 * record, after restoring mod->dev->drv. Not the task memory: mod_free()
 	 * would follow the allocator state of the faulted module, which it could
 	 * have overwritten, without the checks the module delete path makes. The
