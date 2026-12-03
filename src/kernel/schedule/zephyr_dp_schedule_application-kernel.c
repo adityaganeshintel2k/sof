@@ -117,6 +117,7 @@ struct scheduler_dp_task_kobj {
 struct dp_fault_wq {
 	struct k_work_q q;
 	struct k_work work;
+	struct k_thread thread;		/* runs q, see dp_fault_wq_thread() */
 	struct list_item faulted;	/* faulted DP task records, under dp_task_kobj_lock */
 	uint16_t core;
 };
@@ -888,16 +889,35 @@ static void dp_fault_work_fn(struct k_work *work)
 	} while (kobj);
 }
 
-int scheduler_dp_fault_wq_init(void)
+/* Thread of the recovery work queue of a core, runs the queue forever */
+static void dp_fault_wq_thread(void *p1, void *p2, void *p3)
 {
 	const struct k_work_queue_config cfg = {
 		.name = "dp_fault",
 	};
+	struct dp_fault_wq *wq = p1;
+	k_spinlock_key_t key;
+
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	/*
+	 * Publish the queue for scheduler_dp_thread_faulted() just before it
+	 * runs. No DP thread of this core can fault in between: they have a
+	 * lower priority, and this thread only blocks in k_work_queue_run().
+	 */
+	key = k_spin_lock(&dp_task_kobj_lock);
+	dp_fault_wq[wq->core] = wq;
+	k_spin_unlock(&dp_task_kobj_lock, key);
+
+	k_work_queue_run(&wq->q, &cfg);
+}
+
+int scheduler_dp_fault_wq_init(void)
+{
 	unsigned int core = cpu_get_id();
 	struct dp_fault_wq *wq;
-	k_spinlock_key_t key;
 	k_tid_t thread;
-	int ret;
 
 	if (dp_fault_wq[core])
 		return 0;
@@ -909,33 +929,31 @@ int scheduler_dp_fault_wq_init(void)
 	wq->core = core;
 	list_init(&wq->faulted);
 	k_work_init(&wq->work, dp_fault_work_fn);
-
-	/* above the DP threads, below LL, IPC and IDC */
 	k_work_queue_init(&wq->q);
-	k_work_queue_start(&wq->q, dp_fault_wq_stack[core],
-			   K_KERNEL_STACK_SIZEOF(dp_fault_wq_stack[core]),
-			   CONFIG_DP_THREAD_PRIORITY - 1, &cfg);
 
-	/* the work must run on the faulting core, see dp_fault_sch_get() */
-	thread = k_work_queue_thread_get(&wq->q);
-	k_thread_suspend(thread);
+	/*
+	 * Above the DP threads, below LL, IPC and IDC. The work must run on
+	 * the faulting core, see dp_fault_sch_get(). Pin the thread before it
+	 * starts: this runs when a secondary core is brought up, where a thread
+	 * that already runs on another core can't be safely suspended to pin it.
+	 */
+	thread = k_thread_create(&wq->thread, dp_fault_wq_stack[core],
+				 K_KERNEL_STACK_SIZEOF(dp_fault_wq_stack[core]),
+				 dp_fault_wq_thread, wq, NULL, NULL,
+				 CONFIG_DP_THREAD_PRIORITY - 1, 0, K_FOREVER);
 #ifdef CONFIG_SCHED_CPU_MASK
-	ret = k_thread_cpu_pin(thread, core);
-#else
-	ret = 0;
-#endif
-	k_thread_resume(thread);
+	int ret = k_thread_cpu_pin(thread, core);
 
 	if (ret < 0) {
-		/* leave the queue idle, DP faults on this core won't be recovered */
+		/* DP faults on this core won't be recovered */
 		LOG_ERR("DP fault work queue pin to core %u failed %d", core, ret);
+		k_thread_abort(thread);
+		rfree(wq);
 		return ret;
 	}
+#endif
 
-	/* publish last, scheduler_dp_thread_faulted() reads it */
-	key = k_spin_lock(&dp_task_kobj_lock);
-	dp_fault_wq[core] = wq;
-	k_spin_unlock(&dp_task_kobj_lock, key);
+	k_thread_start(thread);
 
 	return 0;
 }
