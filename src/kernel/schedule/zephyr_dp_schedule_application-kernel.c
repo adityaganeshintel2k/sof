@@ -763,18 +763,22 @@ static bool dp_fault_list_node_valid(struct scheduler_dp_data *dp_sch,
  * to IPC processing, could deadlock. The tick source then keeps running a
  * dummy LL task until the next DP task of the core is stopped, scheduling it
  * again for a new DP task is harmless.
+ *
+ * @return false if the task can't be removed safely: no DP scheduler, or list
+ *	   links that don't check out. Then nothing is changed.
  */
-static void dp_fault_task_unlink(struct scheduler_dp_task_kobj *kobj)
+static bool dp_fault_task_unlink(struct scheduler_dp_task_kobj *kobj)
 {
 	struct scheduler_dp_data *dp_sch = dp_fault_sch_get();
 	struct list_item *tlist = &kobj->task->list;
 	struct list_item *next, *prev;
 	unsigned int lock_key;
 	k_spinlock_key_t key;
+	bool unlinked = true;
 
 	if (!dp_sch) {
 		LOG_ERR("comp %#x: no DP scheduler on core %u", kobj->comp_id, kobj->core);
-		return;
+		return false;
 	}
 
 	lock_key = scheduler_dp_lock(kobj->core);
@@ -791,15 +795,20 @@ static void dp_fault_task_unlink(struct scheduler_dp_task_kobj *kobj)
 		    next->prev == tlist && prev->next == tlist)
 			list_item_del(tlist);
 		else
-			LOG_ERR("comp %#x: DP task list corrupted, task not removed",
-				kobj->comp_id);
+			unlinked = false;
 	}
 
 	k_spin_unlock(&dp_task_kobj_lock, key);
 
-	kobj->task->state = SOF_TASK_STATE_CANCEL;
+	if (unlinked)
+		kobj->task->state = SOF_TASK_STATE_CANCEL;
 
 	scheduler_dp_unlock(lock_key);
+
+	if (!unlinked)
+		LOG_ERR("comp %#x: DP task list corrupted, task not removed", kobj->comp_id);
+
+	return unlinked;
 }
 
 /*
@@ -813,8 +822,15 @@ static void dp_fault_task_free(struct scheduler_dp_task_kobj *kobj)
 	uint32_t comp_id = kobj->comp_id;
 	int ret;
 
-	/* 1. stop scheduling the task */
-	dp_fault_task_unlink(kobj);
+	/*
+	 * 1. stop scheduling the task. If that can't be done safely, free
+	 * nothing: the record stays faulted, and the module delete path frees
+	 * the task, with the checks it makes for a live DP thread.
+	 */
+	if (!dp_fault_task_unlink(kobj)) {
+		LOG_ERR("comp %#x: faulted DP task left for the module delete path", comp_id);
+		return;
+	}
 
 	/*
 	 * Take the record before anything it holds is freed, so that no lookup
