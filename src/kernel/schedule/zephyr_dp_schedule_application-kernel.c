@@ -619,9 +619,11 @@ int scheduler_dp_task_abort(const struct comp_dev *dev, bool free_module, struct
 	if (free_module)
 		scheduler_dp_thread_ipc(copy.mod, SOF_IPC4_MOD_DELETE_INSTANCE, NULL);
 
-	/* the task was never scheduled, stop the thread and free its stack */
+	/*
+	 * the task was never scheduled, stop the thread. Its stack is freed with
+	 * the record below, see dp_task_kobj_release()
+	 */
 	k_thread_abort(copy.thread);
-	user_stack_free(copy.stack);
 	if (vreg)
 		*vreg = copy.vreg;
 
