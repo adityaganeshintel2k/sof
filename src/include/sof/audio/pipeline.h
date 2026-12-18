@@ -421,9 +421,11 @@ int pipeline_comp_dp_task_init(struct comp_dev *comp, struct vregion *vreg);
  * \brief Frees the DP task of a component, if it still has one.
  *
  * With CONFIG_ZEPHYR_DP_FAULT_RECOVERY this is serialized with the DP fault
- * recovery by scheduler_dp_free_lock(): if the DP thread faulted and the
- * recovery has already freed the task, comp->task is NULL and nothing is done.
- * Without it, only the module delete path frees DP tasks and no lock is taken.
+ * recovery by scheduler_dp_free_lock(), for the core in the kernel DP task
+ * record, see scheduler_dp_task_core(): if the DP thread faulted and the
+ * recovery has already freed the task, there is no record and only an idle DP
+ * tick source of the core is stopped. Without it, only the module delete path
+ * frees DP tasks and no lock is taken.
  * \param[in,out] comp Component device whose DP task is freed.
  */
 void pipeline_comp_dp_task_free(struct comp_dev *comp);

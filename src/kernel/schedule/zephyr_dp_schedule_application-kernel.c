@@ -671,6 +671,19 @@ int scheduler_dp_task_abort(const struct comp_dev *dev, bool free_module, struct
 	return 0;
 }
 
+#if CONFIG_ZEPHYR_DP_FAULT_RECOVERY
+int z_impl_scheduler_dp_task_core(const struct comp_dev *dev)
+{
+	k_spinlock_key_t key = k_spin_lock(&dp_task_kobj_lock);
+	struct scheduler_dp_task_kobj *kobj = dp_task_kobj_find_dev(dev);
+	int core = kobj ? kobj->core : -ENOENT;
+
+	k_spin_unlock(&dp_task_kobj_lock, key);
+
+	return core;
+}
+#endif
+
 #ifdef CONFIG_THREAD_NAME
 static void scheduler_dp_thread_name_set(k_tid_t thread_id, struct processing_module *mod)
 {
@@ -1591,6 +1604,18 @@ int z_vrfy_scheduler_dp_kick(const struct scheduler_dp_kick *kicks, uint32_t cou
 	return z_impl_scheduler_dp_kick(kkicks, count);
 }
 #include <zephyr/syscalls/scheduler_dp_kick_mrsh.c>
+
+#if CONFIG_ZEPHYR_DP_FAULT_RECOVERY
+/* @dev is only compared with the record keys, never dereferenced */
+int z_vrfy_scheduler_dp_task_core(const struct comp_dev *dev)
+{
+	/* the IPC user thread frees DP tasks, see pipeline_comp_dp_task_free() */
+	SOF_SYSCALL_CALLER_CHECK(SOF_SYSUSER_IPC);
+
+	return z_impl_scheduler_dp_task_core(dev);
+}
+#include <zephyr/syscalls/scheduler_dp_task_core_mrsh.c>
+#endif
 
 #if CONFIG_FAST_GET && CONFIG_SOF_VREGION_OWNER_HEAP && FAST_GET_STAGED
 /* Kill the caller unless it is the DP thread of @mod, by the kernel-only record */
