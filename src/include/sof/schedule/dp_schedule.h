@@ -285,6 +285,22 @@ __syscall int scheduler_dp_vregion_map(struct processing_module *mod, struct vre
  */
 __syscall void scheduler_dp_vregion_unmap(struct processing_module *mod, struct vregion *vreg);
 
+#if CONFIG_ZEPHYR_DP_FAULT_RECOVERY
+/**
+ * @brief Get the core of the DP task of a component from its kernel DP task record.
+ *
+ * The core in the IPC configuration of the component is in module memory,
+ * which the DP thread can write, so pipeline_comp_dp_task_free() takes the
+ * DP task freeing lock of the core returned by this. In user mode only the
+ * IPC user thread may call this.
+ *
+ * @param[in] dev Component of the DP module, only compared with the records.
+ * @return Core of the DP task, or -ENOENT if @p dev has no DP task record,
+ *	   for example once the DP fault recovery has freed its DP task.
+ */
+__syscall int scheduler_dp_task_core(const struct comp_dev *dev);
+#endif
+
 #include <zephyr/syscalls/dp_schedule.h>
 #else
 static inline void scheduler_dp_check_deadline(uint16_t core, uint32_t deadline_clock_ticks)
