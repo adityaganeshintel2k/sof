@@ -393,6 +393,7 @@ graph TD
     PROXY --> MODIPC[SOF_USERSPACE_MOD_IPC_BY_DP_THREAD]
     APP["SOF_USERSPACE_APPLICATION (auto = USERSPACE && !PROXY, needs SOF_VREGIONS)"]
     APP --> DPFR["ZEPHYR_DP_FAULT_RECOVERY (needs ZEPHYR_DP_SCHEDULER, XTENSA)"]
+    LL --> DPFR
 ```
 
 Key options:
@@ -408,7 +409,9 @@ Key options:
 - **`ZEPHYR_DP_FAULT_RECOVERY`** — default `n`. When a DP module thread faults in user mode,
   only that thread is aborted: its DP task is freed on a per-core kernel work queue, IPCs to the
   module stop waiting for it, and the host can delete and re-create the module. Without it, a
-  DP thread fault halts the DSP.
+  DP thread fault halts the DSP. Needs `SOF_USERSPACE_LL`: modules are then deleted in the IPC
+  user thread, which tells DP modules from the LL modules it lists (`module_is_user_dp()`), not
+  from the DP task record that the recovery frees.
 - **`SOF_USERSPACE`** — a separate WIP flag for userspace *modules*; do not confuse with
   `USERSPACE` (the Zephyr option) or `SOF_USERSPACE_LL`.
 
