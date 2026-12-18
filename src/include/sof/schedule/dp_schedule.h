@@ -287,9 +287,10 @@ bool scheduler_dp_thread_faulted(k_tid_t thread);
 /**
  * @brief Take the per-core lock serializing DP task freeing.
  *
- * Held by the DP fault recovery work and by pipeline_comp_dp_task_free(), so
- * that a DP task is freed exactly once when the host deletes a module whose DP
- * thread has faulted.
+ * Held by the DP fault recovery work, by pipeline_comp_dp_task_free() and by
+ * scheduler_dp_task_abort(), so that a DP task is freed exactly once when the
+ * host deletes a module whose DP thread has faulted, or when the creation of
+ * such a module fails.
  *
  * @param[in] core Core of the DP task.
  */

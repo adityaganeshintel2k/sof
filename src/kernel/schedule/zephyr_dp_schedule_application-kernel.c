@@ -593,27 +593,61 @@ void z_impl_scheduler_dp_internal_free(struct task *task)
 		tr_err(&dp_tr, "unknown DP task %p", task);
 }
 
-int scheduler_dp_task_abort(const struct comp_dev *dev, bool free_module, struct vregion **vreg)
+/* Find the record for the component @dev, caller holds dp_task_kobj_lock */
+static struct scheduler_dp_task_kobj *dp_task_kobj_find_dev(const struct comp_dev *dev)
 {
-	k_spinlock_key_t key = k_spin_lock(&dp_task_kobj_lock);
 	struct scheduler_dp_task_kobj *kobj;
-	struct scheduler_dp_task_kobj copy;
 	struct list_item *item;
-	bool found = false;
 
 	list_for_item(item, &dp_task_kobj_list) {
 		kobj = container_of(item, struct scheduler_dp_task_kobj, list);
-		if (kobj->dev == dev) {
-			copy = *kobj;
-			found = true;
-			break;
-		}
+		if (kobj->dev == dev)
+			return kobj;
 	}
+
+	return NULL;
+}
+
+/* Copy the record for the component @dev to @copy */
+static bool dp_task_kobj_peek_dev(const struct comp_dev *dev,
+				  struct scheduler_dp_task_kobj *copy)
+{
+	k_spinlock_key_t key = k_spin_lock(&dp_task_kobj_lock);
+	struct scheduler_dp_task_kobj *kobj = dp_task_kobj_find_dev(dev);
+
+	if (kobj)
+		*copy = *kobj;
 
 	k_spin_unlock(&dp_task_kobj_lock, key);
 
-	if (!found)
+	return kobj != NULL;
+}
+
+int scheduler_dp_task_abort(const struct comp_dev *dev, bool free_module, struct vregion **vreg)
+{
+	struct scheduler_dp_task_kobj copy;
+
+	if (!dp_task_kobj_peek_dev(dev, &copy))
 		return -ENOENT;
+
+#if CONFIG_ZEPHYR_DP_FAULT_RECOVERY
+	const uint32_t gen = copy.gen;
+	const uint16_t core = copy.core;
+
+	/*
+	 * The DP fault recovery frees the task of a DP thread that faulted, also
+	 * in the module's .init(), with this lock held, see dp_fault_work_fn().
+	 * It runs below the IPC thread priority, so it may have freed the task
+	 * meanwhile, or be preempted half-way: copy the record again with the
+	 * lock held. Without it, the recovery has freed the thread in the first
+	 * copy, and the caller can free the module memory.
+	 */
+	scheduler_dp_free_lock(core);
+	if (!dp_task_kobj_peek_dev(dev, &copy) || copy.gen != gen) {
+		scheduler_dp_free_unlock(core);
+		return -ENOENT;
+	}
+#endif
 
 	/* let the DP thread run the module's .free() and release its resources */
 	if (free_module)
@@ -629,6 +663,10 @@ int scheduler_dp_task_abort(const struct comp_dev *dev, bool free_module, struct
 
 	/* only the record copied above, this drops its reference to the region */
 	scheduler_dp_internal_free_kobj(copy.task, &copy);
+
+#if CONFIG_ZEPHYR_DP_FAULT_RECOVERY
+	scheduler_dp_free_unlock(core);
+#endif
 
 	return 0;
 }
