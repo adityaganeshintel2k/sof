@@ -970,6 +970,15 @@ __cold void module_adapter_free(struct comp_dev *dev)
 	if (ret)
 		LOG_ERR_COMP(dev, "failed with error: %d", ret);
 
+#if CONFIG_ZEPHYR_DP_SCHEDULER
+	/*
+	 * Serialized with the DP fault recovery, which may have freed the task.
+	 * Chosen by user_dp, not by the component, which the DP thread can write.
+	 */
+	if (user_dp)
+		pipeline_comp_dp_task_free(dev);
+	else
+#endif
 	if (dev->task)
 		schedule_task_free(dev->task);
 
